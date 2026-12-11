@@ -73,6 +73,7 @@ jobs:
                 echo "$out" | grep -q "Signature verification: ok" || ok=0
                 echo "$out" | grep -q "Subject: .*CN=$WINDOWS_SIGNER" || ok=0
                 echo "$out" | grep -q -i "Timestamp" || ok=0
+                [ "$ok" = 1 ] || { echo "--- osslsigncode $name:"; echo "$out" | head -60; }
                 ;;
               appcast-*.xml) ;;   # wird unten geprüft
               *) echo "Unerwartete Datei: $name"; ok=0 ;;
