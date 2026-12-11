@@ -25,6 +25,9 @@ env:
   APPLE_TEAM_ID: "95X2T4VXM6"
   WINDOWS_SIGNER: "Freshworx GmbH & Co.KG"
   SPARKLE_PUBLIC_KEY: "M6oS84uUX9OBesj2U+qdN4UzWctumjpFBxCHcJ179t8="
+  # Stammzertifikat der Azure-Artifact-Signing-Kette (nicht in der Web-CA-Liste von macOS), festgepinnt
+  MS_ROOT_URL: "https://www.microsoft.com/pkiops/certs/Microsoft%20Identity%20Verification%20Root%20Certificate%20Authority%202020.crt"
+  MS_ROOT_SHA256: "5367f20c7ade0e2bca790915056d086b720c33c1fa2a2661acf787e3292e1270"
 
 jobs:
   verify:
@@ -44,6 +47,10 @@ jobs:
         run: |
           brew install osslsigncode >/dev/null
           python3 -m pip install --quiet --break-system-packages pynacl
+          curl -fsSL "$MS_ROOT_URL" -o ms-root.crt
+          echo "$MS_ROOT_SHA256  ms-root.crt" | shasum -a 256 -c -
+          openssl x509 -inform DER -in ms-root.crt -out ms-root.pem
+          cat /etc/ssl/cert.pem ms-root.pem > ca-bundle.pem
 
       - name: Signaturen prüfen
         run: |
@@ -69,9 +76,11 @@ jobs:
                 [ -n "$app" ] && check_mac_app "$app" || ok=0
                 ;;
               *.exe)
-                out="$(osslsigncode verify -in "$f" 2>&1)" || ok=0
+                out="$(osslsigncode verify -CAfile ca-bundle.pem -TSA-CAfile ca-bundle.pem -in "$f" 2>&1)" || ok=0
                 echo "$out" | grep -q "Signature verification: ok" || ok=0
-                echo "$out" | grep -q "Subject: .*CN=$WINDOWS_SIGNER" || ok=0
+                # Unterzeichner exakt Freshworx, ausgestellt von Microsofts Identitätsprüfung
+                echo "$out" | grep -q -F "Subject: CN=$WINDOWS_SIGNER,O=$WINDOWS_SIGNER," || ok=0
+                echo "$out" | grep -q -F "Issuer : CN=Microsoft ID Verified CS" || ok=0
                 echo "$out" | grep -q -i "Timestamp" || ok=0
                 [ "$ok" = 1 ] || { echo "--- osslsigncode $name:"; echo "$out" | head -60; }
                 ;;
