@@ -1,0 +1,126 @@
+# Prüft jedes Release dieses Repos: Nur Dateien von Freshworx dürfen hier bleiben.
+#
+#   macOS (.dmg/.zip): Developer-ID-Signatur des Teams 95X2T4VXM6, von Apple notarisiert (gestapelt)
+#   Windows (.exe):    Authenticode-Signatur "Freshworx GmbH & Co.KG" mit gültiger Kette und Zeitstempel
+#   Alle Update-Dateien: EdDSA-Signatur (Sparkle) aus den Appcasts gegen den öffentlichen Schlüssel
+#
+# ENFORCE=false: nur prüfen und melden.  ENFORCE=true: fehlerhafte Dateien löschen, Release auf Entwurf.
+# Kein Geheimnis nötig: nur öffentliche Schlüssel/IDs und das GITHUB_TOKEN der Action.
+name: Release prüfen
+
+on:
+  release:
+    types: [published, edited]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release-Tag, z. B. v3.5.104"
+        required: true
+
+permissions:
+  contents: write
+
+env:
+  ENFORCE: "false"
+  APPLE_TEAM_ID: "95X2T4VXM6"
+  WINDOWS_SIGNER: "Freshworx GmbH & Co.KG"
+  SPARKLE_PUBLIC_KEY: "M6oS84uUX9OBesj2U+qdN4UzWctumjpFBxCHcJ179t8="
+
+jobs:
+  verify:
+    runs-on: macos-latest
+    steps:
+      - name: Release-Dateien laden
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name || inputs.tag }}
+        run: |
+          echo "TAG=$TAG" >> "$GITHUB_ENV"
+          mkdir assets
+          gh release download "$TAG" -R "$GITHUB_REPOSITORY" -D assets
+          ls -l assets
+
+      - name: Werkzeuge
+        run: |
+          brew install osslsigncode >/dev/null
+          python3 -m pip install --quiet --break-system-packages pynacl
+
+      - name: Signaturen prüfen
+        run: |
+          set -u
+          FAILED=()
+          check_mac_app() {  # $1 = .app
+            codesign --verify --deep --strict "$1" || return 1
+            codesign -dv --verbose=4 "$1" 2>&1 | grep -q "^TeamIdentifier=$APPLE_TEAM_ID$" || { echo "falsches Team"; return 1; }
+            spctl -a -t exec -vv "$1" 2>&1 | grep -q "source=Notarized Developer ID" || { echo "nicht notarisiert"; return 1; }
+            xcrun stapler validate "$1" >/dev/null || return 1
+          }
+          for f in assets/*; do
+            name="$(basename "$f")"; ok=1
+            case "$name" in
+              *.dmg)
+                codesign -dv --verbose=4 "$f" 2>&1 | grep -q "^TeamIdentifier=$APPLE_TEAM_ID$" || ok=0
+                spctl -a -t open --context context:primary-signature -vv "$f" 2>&1 | grep -q "source=Notarized Developer ID" || ok=0
+                xcrun stapler validate "$f" >/dev/null || ok=0
+                ;;
+              *.zip)
+                tmp="$(mktemp -d)"; ditto -x -k "$f" "$tmp" || ok=0
+                app="$(find "$tmp" -maxdepth 1 -name '*.app' | head -1)"
+                [ -n "$app" ] && check_mac_app "$app" || ok=0
+                ;;
+              *.exe)
+                out="$(osslsigncode verify -in "$f" 2>&1)" || ok=0
+                echo "$out" | grep -q "Signature verification: ok" || ok=0
+                echo "$out" | grep -q "Subject: .*CN=$WINDOWS_SIGNER" || ok=0
+                echo "$out" | grep -q -i "Timestamp" || ok=0
+                ;;
+              appcast-*.xml) ;;   # wird unten geprüft
+              *) echo "Unerwartete Datei: $name"; ok=0 ;;
+            esac
+            if [ "$ok" = 1 ]; then echo "OK      $name"; else echo "FEHLER  $name"; FAILED+=("$name"); fi
+          done
+
+          # EdDSA: jede enclosure eines Appcasts muss zur Datei im Release passen
+          python3 - <<'PY' || FAILED+=("EdDSA")
+          import base64, glob, os, re, sys
+          from nacl.signing import VerifyKey
+          key = VerifyKey(base64.b64decode(os.environ["SPARKLE_PUBLIC_KEY"]))
+          tag = os.environ["TAG"]; bad = False
+          appcasts = glob.glob("assets/appcast-*.xml")
+          if not appcasts:
+              print("FEHLER  keine Appcasts (appcast-*.xml) im Release"); sys.exit(1)
+          for ac in appcasts:
+              xml = open(ac, encoding="utf-8").read()
+              ver = re.search(r"<sparkle:version>([^<]+)</sparkle:version>", xml)
+              if not ver or "v" + ver.group(1) != tag:
+                  print(f"FEHLER  {os.path.basename(ac)}: Version passt nicht zum Tag {tag}"); bad = True; continue
+              for enc in re.findall(r"<enclosure\b[^>]*>", xml, re.S):
+                  url = re.search(r'url="([^"]+)"', enc).group(1)
+                  sig = re.search(r'sparkle:edSignature="([^"]+)"', enc).group(1)
+                  prefix = f"https://github.com/{os.environ['GITHUB_REPOSITORY']}/releases/download/{tag}/"
+                  if not url.startswith(prefix):
+                      print(f"FEHLER  {url} zeigt nicht auf dieses Release"); bad = True; continue
+                  path = "assets/" + url[len(prefix):]
+                  try:
+                      key.verify(open(path, "rb").read(), base64.b64decode(sig))
+                      print(f"OK      EdDSA {os.path.basename(path)}")
+                  except Exception as e:
+                      print(f"FEHLER  EdDSA {os.path.basename(path)}: {e}"); bad = True
+          sys.exit(1 if bad else 0)
+          PY
+
+          if [ ${#FAILED[@]} -eq 0 ]; then echo "Alle Prüfungen bestanden."; exit 0; fi
+          echo "Fehlgeschlagen: ${FAILED[*]}"
+          printf '%s\n' "${FAILED[@]}" > failed.txt
+          exit 1
+
+      - name: Fehlerhafte Dateien entfernen (nur mit ENFORCE=true)
+        if: failure() && env.ENFORCE == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release edit "$TAG" -R "$GITHUB_REPOSITORY" --draft=true
+          while read -r name; do
+            [ "$name" = "EdDSA" ] && continue
+            gh release delete-asset "$TAG" "$name" -R "$GITHUB_REPOSITORY" -y || true
+          done < failed.txt
