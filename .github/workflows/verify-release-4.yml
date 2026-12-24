@@ -47,7 +47,13 @@ jobs:
       - name: Werkzeuge
         run: |
           brew install osslsigncode >/dev/null
-          python3 -m pip install --quiet --break-system-packages pyyaml
+          # Fremdcode in einem Job mit Schreibrecht: feste Version, Prüfsummen, nur fertige Pakete, eigene Umgebung.
+          printf '%s\n' "pyyaml==6.0.5 \\" \
+            "  --hash=sha256:33484b3c959ab405a3b120f664b0d8eb6aeae302b4e3fe3eab0e558d9eac7b5c \\" \
+            "  --hash=sha256:a4b16f83777eef76db37cc56ff6a00db7a9fd140e3b3eac8e3c10ba8bde7fe9b \\" \
+            "  --hash=sha256:cc7d000b00dad317f2a7498e5a1dad502aab02e1e174e6bd209e9c7b4eaece4b" > yml-requirements.txt
+          python3 -m venv yml-venv
+          yml-venv/bin/pip install --quiet --only-binary=:all: --require-hashes -r yml-requirements.txt
           curl -fsSL "$MS_ROOT_URL" -o ms-root.crt
           echo "$MS_ROOT_SHA256  ms-root.crt" | shasum -a 256 -c -
           openssl x509 -inform DER -in ms-root.crt -out ms-root.pem
@@ -138,7 +144,7 @@ jobs:
           done
 
           # Die YML-Dateien sind das, was die Programme und EL4 lesen.
-          python3 - <<'PY' || fail "yml" "latest*.yml oder Blockmaps passen nicht zu den Dateien"
+          yml-venv/bin/python -I - <<'PY' || fail "yml" "latest*.yml oder Blockmaps passen nicht zu den Dateien"
           import base64, gzip, hashlib, json, os, sys, yaml
 
           tag = os.environ["TAG"]
@@ -231,7 +237,7 @@ jobs:
             echo "Entwurf – keine Benachrichtigung."
             exit 0
           fi
-          python3 - <<'PY'
+          python3 -I - <<'PY'
           import hashlib, hmac, json, os, urllib.request
           body = json.dumps({"action": "published",
                              "repository": {"full_name": os.environ["GITHUB_REPOSITORY"]},
