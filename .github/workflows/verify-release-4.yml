@@ -1,0 +1,229 @@
+# Prüft jedes Release von etope Lister 4 (Tag v4.*) in freshworx/etopelister4update.
+#
+#   macOS (.dmg/.zip): Developer-ID-Signatur des Teams 95X2T4VXM6, von Apple notarisiert (gestapelt)
+#   Windows (.exe):    Authenticode-Signatur "Freshworx GmbH & Co.KG" mit gültiger Kette und Zeitstempel
+#   latest-mac.yml, latest.yml: Version = Tag, Adressen zeigen in dieses Release, Größe und SHA-512 stimmen
+#
+# ENFORCE=false: nur prüfen und melden.  ENFORCE=true: fehlerhafte Dateien löschen, Release auf Entwurf.
+# Nach bestandener Prüfung wird EL4 benachrichtigt, auch bei Vorabversionen (Beta), nicht bei Entwürfen.
+# Repo-Variable LISTER4_WEBHOOK_URL und Repo-Geheimnis LISTER4_WEBHOOK_SECRET wie bei verify-release.yml.
+name: Release prüfen (Lister 4)
+
+on:
+  release:
+    types: [published, edited]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release-Tag, z. B. v4.0.1"
+        required: true
+
+permissions:
+  contents: write
+
+env:
+  ENFORCE: "false"
+  APPLE_TEAM_ID: "95X2T4VXM6"
+  WINDOWS_SIGNER: "Freshworx GmbH & Co.KG"
+  MS_ROOT_URL: "https://www.microsoft.com/pkiops/certs/Microsoft%20Identity%20Verification%20Root%20Certificate%20Authority%202020.crt"
+  MS_ROOT_SHA256: "5367f20c7ade0e2bca790915056d086b720c33c1fa2a2661acf787e3292e1270"
+
+jobs:
+  verify:
+    if: ${{ startsWith(github.event.release.tag_name || inputs.tag, 'v4.') }}
+    runs-on: macos-latest
+    steps:
+      - name: Release-Dateien laden
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name || inputs.tag }}
+        run: |
+          [[ "$TAG" =~ ^v4\.[0-9]+\.[0-9]+(-(alpha|beta|rc)\.[0-9]+)?$ ]] || { echo "Unerwarteter Tag: $TAG"; exit 1; }
+          echo "TAG=$TAG" >> "$GITHUB_ENV"
+          mkdir assets
+          gh release download "$TAG" -R "$GITHUB_REPOSITORY" -D assets
+          ls -l assets
+
+      - name: Werkzeuge
+        run: |
+          brew install osslsigncode >/dev/null
+          curl -fsSL "$MS_ROOT_URL" -o ms-root.crt
+          echo "$MS_ROOT_SHA256  ms-root.crt" | shasum -a 256 -c -
+          openssl x509 -inform DER -in ms-root.crt -out ms-root.pem
+
+      - name: Signaturen prüfen
+        run: |
+          set -u
+          VERSION="${TAG#v}"
+          BASE="etope-lister-4-$VERSION"
+          : > failed.txt
+          fail() { echo "FEHLER  $1: $2"; echo "$1" >> failed.txt; }
+
+          check_mac_app() {  # $1 = .app, $2 = Name für die Meldung
+            codesign --verify --deep --strict "$1" || fail "$2" "Signatur ungültig"
+            codesign -dv --verbose=4 "$1" 2>&1 | grep -q "^TeamIdentifier=$APPLE_TEAM_ID$" || fail "$2" "falsches Team"
+            spctl -a -t exec -vv "$1" 2>&1 | grep -q "source=Notarized Developer ID" || fail "$2" "nicht notarisiert"
+            xcrun stapler validate "$1" >/dev/null || fail "$2" "kein geheftetes Ticket"
+            [ "$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$1/Contents/Info.plist")" = "$VERSION" ] || fail "$2" "App-Version passt nicht zum Tag"
+          }
+
+          # Dateiversion aus den Abschnitten der EXE (nicht aus angehängten Daten).
+          exe_version() {
+            python3 -I - "$1" <<'PY'
+          import struct, sys
+          data = open(sys.argv[1], "rb").read()
+          pe = struct.unpack_from("<I", data, 0x3C)[0]
+          count, optional = struct.unpack_from("<H", data, pe + 6)[0], struct.unpack_from("<H", data, pe + 20)[0]
+          found = set()
+          for i in range(count):
+              section = pe + 24 + optional + 40 * i
+              size, start = struct.unpack_from("<II", data, section + 16)
+              part = data[start:start + size]
+              at = part.find(b"\xbd\x04\xef\xfe")
+              while at >= 0:
+                  major_minor, build_rev = struct.unpack_from("<II", part, at + 8)
+                  found.add(f"{major_minor >> 16}.{major_minor & 0xFFFF}.{build_rev >> 16}")
+                  at = part.find(b"\xbd\x04\xef\xfe", at + 4)
+          print(found.pop() if len(found) == 1 else "unklar")
+          PY
+          }
+
+          for name in "$BASE-mac-arm64.dmg" "$BASE-mac-arm64.zip" "$BASE-mac-arm64.zip.blockmap" \
+                      "$BASE-win-x64.exe" "$BASE-win-x64.exe.blockmap" latest-mac.yml latest.yml; do
+            [ -f "assets/$name" ] || fail "fehlt" "$name ist nicht im Release"
+          done
+
+          for f in assets/*; do
+            name="$(basename "$f")"
+            case "$name" in
+              "$BASE-mac-arm64.dmg")
+                codesign -dv --verbose=4 "$f" 2>&1 | grep -q "^TeamIdentifier=$APPLE_TEAM_ID$" || fail "$name" "falsches Team"
+                spctl -a -t open --context context:primary-signature -vv "$f" 2>&1 | grep -q "source=Notarized Developer ID" || fail "$name" "nicht notarisiert"
+                xcrun stapler validate "$f" >/dev/null || fail "$name" "kein geheftetes Ticket"
+                mount="$(mktemp -d)"
+                if hdiutil attach -readonly -nobrowse -noautoopen -mountpoint "$mount" "$f" >/dev/null; then
+                  app="$(find "$mount" -maxdepth 1 -name '*.app' | head -1)"
+                  if [ -n "$app" ]; then check_mac_app "$app" "$name"; else fail "$name" "keine App darin"; fi
+                  hdiutil detach "$mount" >/dev/null || true
+                else
+                  fail "$name" "nicht einhängbar"
+                fi
+                ;;
+              "$BASE-mac-arm64.zip")
+                tmp="$(mktemp -d)"
+                ditto -x -k "$f" "$tmp" || fail "$name" "nicht entpackbar"
+                app="$(find "$tmp" -maxdepth 1 -name '*.app' | head -1)"
+                if [ -n "$app" ]; then check_mac_app "$app" "$name"; else fail "$name" "keine App darin"; fi
+                ;;
+              "$BASE-win-x64.exe")
+                out="$(osslsigncode verify -CAfile ms-root.pem -TSA-CAfile ms-root.pem -in "$f" 2>&1)" || fail "$name" "Prüfung gescheitert"
+                echo "$out" | grep -q "Signature verification: ok" || fail "$name" "Signatur ungültig"
+                [ "$(echo "$out" | grep -c '^Signature Index:')" = 1 ] || fail "$name" "nicht genau eine Signatur"
+                # Name und Aussteller müssen am selben Zertifikat stehen: nur der Block des Unterzeichners zählt.
+                signer="$(echo "$out" | awk '/^Signer.s certificate:/{on=1; next} /^Message digest algorithm/{on=0} on')"
+                [ "$(echo "$signer" | grep -c 'Subject:')" = 1 ] || fail "$name" "Unterzeichner nicht eindeutig"
+                echo "$signer" | grep -q -F "Subject: CN=$WINDOWS_SIGNER,O=$WINDOWS_SIGNER," || fail "$name" "falscher Unterzeichner"
+                echo "$signer" | grep -q -F "Issuer : CN=Microsoft ID Verified CS" || fail "$name" "falscher Aussteller"
+                echo "$out" | grep -q -i "Timestamp" || fail "$name" "ohne Zeitstempel"
+                [ "$(exe_version "$f")" = "${VERSION%%-*}" ] || fail "$name" "Programmversion passt nicht zum Tag"
+                ;;
+              "$BASE-mac-arm64.zip.blockmap"|"$BASE-win-x64.exe.blockmap"|latest-mac.yml|latest.yml) ;;
+              *) fail "$name" "unerwartete Datei" ;;
+            esac
+          done
+
+          # Die YML-Dateien sind das, was die Programme und EL4 lesen.
+          python3 - <<'PY' || fail "yml" "latest*.yml passt nicht zu den Dateien"
+          import base64, hashlib, os, re, sys
+          tag = os.environ["TAG"]
+          prefix = f"https://github.com/{os.environ['GITHUB_REPOSITORY']}/releases/download/{tag}/"
+          bad = False
+          def no(text):
+              global bad
+              bad = True
+              print("FEHLER  " + text)
+          for yml in ("latest-mac.yml", "latest.yml"):
+              try:
+                  text = open("assets/" + yml, encoding="utf-8").read()
+              except OSError:
+                  no(yml + " fehlt"); continue
+              version = re.search(r"^version: *['\"]?([0-9.]+)['\"]?\s*$", text, re.M)
+              if not version or "v" + version.group(1) != tag:
+                  no(f"{yml}: Version passt nicht zum Tag {tag}")
+              files = re.findall(r"^ +- url: (\S+)\n +sha512: (\S+)\n +size: (\d+)", text, re.M)
+              if not files or len(files) != len(re.findall(r"^ +- url:", text, re.M)):
+                  no(f"{yml}: Dateiliste unlesbar"); continue
+              paths = re.findall(r"^path: (\S+)", text, re.M)
+              if len(paths) != 1 or paths[0] not in [url for url, _, _ in files]:
+                  no(f"{yml}: path nennt keine der Dateien")
+              for url, sha512, size in files:
+                  name = url[len(prefix):]
+                  if not url.startswith(prefix) or "/" in name or not os.path.isfile("assets/" + name):
+                      no(f"{yml}: {url} zeigt nicht auf eine Datei dieses Releases"); continue
+                  data = open("assets/" + name, "rb").read()
+                  if len(data) != int(size) or base64.b64encode(hashlib.sha512(data).digest()).decode() != sha512:
+                      no(f"{yml}: Größe oder SHA-512 von {name} stimmt nicht")
+                  else:
+                      print(f"OK      {yml}: {name}")
+          sys.exit(1 if bad else 0)
+          PY
+
+          if [ -s failed.txt ]; then exit 1; fi
+          echo "Alle Prüfungen bestanden."
+
+      - name: EL4 benachrichtigen
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WEBHOOK_URL: ${{ vars.LISTER4_WEBHOOK_URL }}
+          WEBHOOK_SECRET: ${{ secrets.LISTER4_WEBHOOK_SECRET }}
+        run: |
+          if [ -z "$WEBHOOK_URL" ] || [ -z "$WEBHOOK_SECRET" ]; then
+            echo "LISTER4_WEBHOOK_URL oder LISTER4_WEBHOOK_SECRET nicht gesetzt – keine Benachrichtigung."
+            exit 0
+          fi
+          case "$WEBHOOK_URL" in
+            https://etope-lister.com/*) ;;
+            *) echo "FEHLER: Webhook-Adresse muss mit https://etope-lister.com/ beginnen"; exit 1 ;;
+          esac
+          if [ "$(gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json isDraft -q .isDraft)" != "false" ]; then
+            echo "Entwurf – keine Benachrichtigung."
+            exit 0
+          fi
+          python3 - <<'PY'
+          import hashlib, hmac, json, os, urllib.request
+          body = json.dumps({"action": "published",
+                             "repository": {"full_name": os.environ["GITHUB_REPOSITORY"]},
+                             "release": {"tag_name": os.environ["TAG"]}},
+                            separators=(",", ":")).encode()
+          sig = hmac.new(os.environ["WEBHOOK_SECRET"].encode(), body, hashlib.sha256).hexdigest()
+          req = urllib.request.Request(os.environ["WEBHOOK_URL"], data=body, method="POST", headers={
+              "Content-Type": "application/json",
+              "User-Agent": "etopelister4update-verify-release",
+              "X-GitHub-Event": "release",
+              "X-GitHub-Delivery": f"actions-{os.environ['GITHUB_RUN_ID']}-{os.environ['GITHUB_RUN_ATTEMPT']}",
+              "X-Hub-Signature-256": "sha256=" + sig,
+          })
+          last = None
+          for attempt in range(3):
+              try:
+                  with urllib.request.urlopen(req, timeout=30) as r:
+                      print("EL4 benachrichtigt: HTTP", r.status)
+                      raise SystemExit(0)
+              except urllib.error.HTTPError as e:
+                  last = f"HTTP {e.code}"
+                  if e.code < 500:
+                      break
+              except Exception as e:
+                  last = str(e)
+          raise SystemExit("Benachrichtigung fehlgeschlagen: " + str(last))
+          PY
+
+      - name: Fehlerhafte Dateien entfernen (nur mit ENFORCE=true)
+        if: failure() && env.ENFORCE == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release edit "$TAG" -R "$GITHUB_REPOSITORY" --draft=true
+          while read -r name; do
+            [ -f "assets/$name" ] && gh release delete-asset "$TAG" "$name" -R "$GITHUB_REPOSITORY" -y || true
+          done < failed.txt
