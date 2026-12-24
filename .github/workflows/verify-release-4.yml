@@ -47,6 +47,7 @@ jobs:
       - name: Werkzeuge
         run: |
           brew install osslsigncode >/dev/null
+          python3 -m pip install --quiet --break-system-packages pyyaml
           curl -fsSL "$MS_ROOT_URL" -o ms-root.crt
           echo "$MS_ROOT_SHA256  ms-root.crt" | shasum -a 256 -c -
           openssl x509 -inform DER -in ms-root.crt -out ms-root.pem
@@ -102,8 +103,11 @@ jobs:
                 xcrun stapler validate "$f" >/dev/null || fail "$name" "kein geheftetes Ticket"
                 mount="$(mktemp -d)"
                 if hdiutil attach -readonly -nobrowse -noautoopen -mountpoint "$mount" "$f" >/dev/null; then
-                  app="$(find "$mount" -maxdepth 1 -name '*.app' | head -1)"
-                  if [ -n "$app" ]; then check_mac_app "$app" "$name"; else fail "$name" "keine App darin"; fi
+                  app="$mount/etope Lister 4.app"
+                  extra="$(ls -A "$mount" | grep -v -x -E 'etope Lister 4\.app|Applications|\.DS_Store|\.VolumeIcon\.icns|\.background\.tiff' || true)"
+                  [ -z "$extra" ] || fail "$name" "unerwarteter Inhalt: $extra"
+                  if [ -e "$mount/Applications" ] && [ "$(readlink "$mount/Applications")" != "/Applications" ]; then fail "$name" "Applications zeigt woandershin"; fi
+                  if [ -d "$app" ] && [ ! -L "$app" ]; then check_mac_app "$app" "$name"; else fail "$name" "keine App darin"; fi
                   hdiutil detach "$mount" >/dev/null || true
                 else
                   fail "$name" "nicht einhängbar"
@@ -112,8 +116,9 @@ jobs:
               "$BASE-mac-arm64.zip")
                 tmp="$(mktemp -d)"
                 ditto -x -k "$f" "$tmp" || fail "$name" "nicht entpackbar"
-                app="$(find "$tmp" -maxdepth 1 -name '*.app' | head -1)"
-                if [ -n "$app" ]; then check_mac_app "$app" "$name"; else fail "$name" "keine App darin"; fi
+                app="$tmp/etope Lister 4.app"
+                if [ "$(ls -A "$tmp")" = "etope Lister 4.app" ] && [ -d "$app" ] && [ ! -L "$app" ]; then check_mac_app "$app" "$name"
+                else fail "$name" "enthält nicht genau die App"; fi
                 ;;
               "$BASE-win-x64.exe")
                 out="$(osslsigncode verify -CAfile ms-root.pem -TSA-CAfile ms-root.pem -in "$f" 2>&1)" || fail "$name" "Prüfung gescheitert"
@@ -133,38 +138,75 @@ jobs:
           done
 
           # Die YML-Dateien sind das, was die Programme und EL4 lesen.
-          python3 - <<'PY' || fail "yml" "latest*.yml passt nicht zu den Dateien"
-          import base64, hashlib, os, re, sys
+          python3 - <<'PY' || fail "yml" "latest*.yml oder Blockmaps passen nicht zu den Dateien"
+          import base64, gzip, hashlib, json, os, sys, yaml
+
           tag = os.environ["TAG"]
+          version = tag[1:]
+          base = f"etope-lister-4-{version}"
           prefix = f"https://github.com/{os.environ['GITHUB_REPOSITORY']}/releases/download/{tag}/"
+          expected = {
+              "latest-mac.yml": [f"{base}-mac-arm64.zip", f"{base}-mac-arm64.dmg"],
+              "latest.yml": [f"{base}-win-x64.exe"],
+          }
+          TOP = {"version", "files", "path", "sha512", "releaseDate", "releaseName", "releaseNotes", "stagingPercentage", "minimumSystemVersion"}
+          ENTRY = {"url", "sha512", "size", "blockMapSize", "isAdminRightsRequired"}
           bad = False
+
           def no(text):
               global bad
               bad = True
               print("FEHLER  " + text)
-          for yml in ("latest-mac.yml", "latest.yml"):
+
+          # Ein echter YAML-Leser, streng: keine Anker, keine doppelten Schlüssel.
+          class Strict(yaml.SafeLoader):
+              def compose_node(self, parent, index):
+                  event = self.peek_event()
+                  if isinstance(event, yaml.AliasEvent) or getattr(event, "anchor", None):
+                      raise yaml.YAMLError("Anker sind nicht erlaubt")
+                  return super().compose_node(parent, index)
+
+          def mapping(loader, node):
+              keys = [loader.construct_object(key, deep=True) for key, _ in node.value]
+              if len(keys) != len(set(keys)):
+                  raise yaml.YAMLError("doppelter Schlüssel")
+              return loader.construct_mapping(node, deep=True)
+
+          Strict.add_constructor(yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, mapping)
+
+          def facts(name):
+              data = open("assets/" + name, "rb").read()
+              return base64.b64encode(hashlib.sha512(data).digest()).decode(), len(data)
+
+          for name, wanted in expected.items():
               try:
-                  text = open("assets/" + yml, encoding="utf-8").read()
-              except OSError:
-                  no(yml + " fehlt"); continue
-              version = re.search(r"^version: *['\"]?([0-9.]+)['\"]?\s*$", text, re.M)
-              if not version or "v" + version.group(1) != tag:
-                  no(f"{yml}: Version passt nicht zum Tag {tag}")
-              files = re.findall(r"^ +- url: (\S+)\n +sha512: (\S+)\n +size: (\d+)", text, re.M)
-              if not files or len(files) != len(re.findall(r"^ +- url:", text, re.M)):
-                  no(f"{yml}: Dateiliste unlesbar"); continue
-              paths = re.findall(r"^path: (\S+)", text, re.M)
-              if len(paths) != 1 or paths[0] not in [url for url, _, _ in files]:
-                  no(f"{yml}: path nennt keine der Dateien")
-              for url, sha512, size in files:
-                  name = url[len(prefix):]
-                  if not url.startswith(prefix) or "/" in name or not os.path.isfile("assets/" + name):
-                      no(f"{yml}: {url} zeigt nicht auf eine Datei dieses Releases"); continue
-                  data = open("assets/" + name, "rb").read()
-                  if len(data) != int(size) or base64.b64encode(hashlib.sha512(data).digest()).decode() != sha512:
-                      no(f"{yml}: Größe oder SHA-512 von {name} stimmt nicht")
-                  else:
-                      print(f"OK      {yml}: {name}")
+                  feed = yaml.load(open("assets/" + name, encoding="utf-8").read(), Loader=Strict)
+                  files = feed["files"]
+                  if set(feed) - TOP or any(set(entry) - ENTRY for entry in files):
+                      no(f"{name}: unbekannte Angabe"); continue
+                  if str(feed["version"]) != version:
+                      no(f"{name}: Version passt nicht zum Tag {tag}")
+                  if sorted(entry["url"] for entry in files) != sorted(prefix + file for file in wanted):
+                      no(f"{name}: nennt nicht genau {wanted}"); continue
+                  for entry in files:
+                      file = entry["url"][len(prefix):]
+                      if (entry["sha512"], entry["size"]) != facts(file):
+                          no(f"{name}: Größe oder SHA-512 von {file} stimmt nicht")
+                      else:
+                          print(f"OK      {name}: {file}")
+                  main = [entry for entry in files if entry["url"] == feed["path"]]
+                  if len(main) != 1 or main[0]["sha512"] != feed["sha512"]:
+                      no(f"{name}: path und sha512 passen nicht zusammen")
+              except Exception as error:
+                  no(f"{name}: unlesbar ({type(error).__name__}: {error})")
+
+          for file in (f"{base}-mac-arm64.zip", f"{base}-win-x64.exe"):
+              try:
+                  blocks = json.loads(gzip.decompress(open(f"assets/{file}.blockmap", "rb").read()))["files"]
+                  if len(blocks) != 1 or blocks[0]["offset"] != 0 or sum(blocks[0]["sizes"]) != os.path.getsize("assets/" + file):
+                      no(f"{file}.blockmap passt nicht zur Datei")
+              except Exception as error:
+                  no(f"{file}.blockmap unlesbar ({type(error).__name__})")
           sys.exit(1 if bad else 0)
           PY
 
