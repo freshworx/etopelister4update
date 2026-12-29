@@ -96,8 +96,15 @@ jobs:
           PY
           }
 
-          for name in "$BASE-mac-arm64.dmg" "$BASE-mac-arm64.zip" "$BASE-mac-arm64.zip.blockmap" \
-                      "$BASE-win-x64.exe" "$BASE-win-x64.exe.blockmap" latest-mac.yml latest.yml; do
+          # Ein Release ohne jede Mac-Datei ist eines nur für Windows; sonst muss die Mac-Fassung vollständig sein.
+          wanted=("$BASE-win-x64.exe" "$BASE-win-x64.exe.blockmap" latest.yml)
+          if compgen -G "assets/*-mac*" >/dev/null; then
+            wanted+=("$BASE-mac-arm64.dmg" "$BASE-mac-arm64.zip" "$BASE-mac-arm64.zip.blockmap" latest-mac.yml)
+          else
+            echo "Nur Windows: keine Mac-Dateien im Release."
+          fi
+
+          for name in "${wanted[@]}"; do
             [ -f "assets/$name" ] || fail "fehlt" "$name ist nicht im Release"
           done
 
@@ -156,6 +163,8 @@ jobs:
               "latest-mac.yml": [f"{base}-mac-arm64.zip", f"{base}-mac-arm64.dmg"],
               "latest.yml": [f"{base}-win-x64.exe"],
           }
+          if not any("-mac" in asset for asset in os.listdir("assets")):
+              del expected["latest-mac.yml"]
           TOP = {"version", "files", "path", "sha512", "releaseDate", "releaseName", "releaseNotes", "stagingPercentage", "minimumSystemVersion"}
           ENTRY = {"url", "sha512", "size", "blockMapSize", "isAdminRightsRequired"}
           bad = False
@@ -207,7 +216,7 @@ jobs:
               except Exception as error:
                   no(f"{name}: unlesbar ({type(error).__name__}: {error})")
 
-          for file in (f"{base}-mac-arm64.zip", f"{base}-win-x64.exe"):
+          for file in (entry for name, files in expected.items() for entry in files if not entry.endswith(".dmg")):
               try:
                   blocks = json.loads(gzip.decompress(open(f"assets/{file}.blockmap", "rb").read()))["files"]
                   if len(blocks) != 1 or blocks[0]["offset"] != 0 or sum(blocks[0]["sizes"]) != os.path.getsize("assets/" + file):
