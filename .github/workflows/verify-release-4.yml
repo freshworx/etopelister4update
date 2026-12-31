@@ -9,6 +9,12 @@
 # Repo-Variable LISTER4_WEBHOOK_URL und Repo-Geheimnis LISTER4_WEBHOOK_SECRET wie bei verify-release.yml.
 name: Release prüfen (Lister 4)
 
+# Veröffentlichen geschieht über diese Action, nicht von Hand: Entwurf anlegen, dann
+#   gh workflow run verify-release-4.yml -f tag=<Tag> -f publish=true
+# Freigegeben wird nur, wenn alle Prüfungen bestehen. Releases sind unveränderlich, nachträglich
+# lässt sich nichts zurücknehmen. Ein von Hand freigegebenes Release wird nur noch gemeldet.
+run-name: Release prüfen ${{ inputs.tag || github.event.release.tag_name }}
+
 on:
   release:
     types: [published, edited]
@@ -17,6 +23,10 @@ on:
       tag:
         description: "Release-Tag, z. B. v4.0.1"
         required: true
+      publish:
+        description: "Entwurf nach bestandener Prüfung veröffentlichen"
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -41,6 +51,8 @@ jobs:
           [[ "$TAG" =~ ^v4\.[0-9]+\.[0-9]+(-(alpha|beta|rc)\.[0-9]+)?$ ]] || { echo "Unerwarteter Tag: $TAG"; exit 1; }
           echo "TAG=$TAG" >> "$GITHUB_ENV"
           mkdir assets
+          # Stand der Dateien merken: Freigegeben wird nur, was auch geprüft wurde.
+          gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json assets -q '.assets[]|.apiUrl+" "+.updatedAt' | sort > assets-geprueft.txt
           gh release download "$TAG" -R "$GITHUB_REPOSITORY" -D assets
           ls -l assets
 
@@ -228,6 +240,19 @@ jobs:
 
           if [ -s failed.txt ]; then exit 1; fi
           echo "Alle Prüfungen bestanden."
+
+      - name: Entwurf veröffentlichen (nur mit publish=true)
+        if: success() && inputs.publish == true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ "$(gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json isDraft -q .isDraft)" != "true" ]; then
+            echo "$TAG ist schon veröffentlicht."
+            exit 0
+          fi
+          gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json assets -q '.assets[]|.apiUrl+" "+.updatedAt' | sort > assets-jetzt.txt
+          diff assets-geprueft.txt assets-jetzt.txt || { echo "FEHLER: Dateien während der Prüfung geändert"; exit 1; }
+          gh release edit "$TAG" -R "$GITHUB_REPOSITORY" --draft=false --prerelease --latest=false
 
       - name: EL4 benachrichtigen
         env:
