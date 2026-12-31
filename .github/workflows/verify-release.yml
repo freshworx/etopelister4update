@@ -62,7 +62,6 @@ jobs:
       - name: Werkzeuge
         run: |
           brew install osslsigncode >/dev/null
-          python3 -m pip install --quiet --break-system-packages pynacl
           curl -fsSL "$MS_ROOT_URL" -o ms-root.crt
           echo "$MS_ROOT_SHA256  ms-root.crt" | shasum -a 256 -c -
           openssl x509 -inform DER -in ms-root.crt -out ms-root.pem
@@ -108,9 +107,19 @@ jobs:
 
           # EdDSA: jede enclosure eines Appcasts muss zur Datei im Release passen
           python3 - <<'PY' || FAILED+=("EdDSA")
-          import base64, glob, os, re, sys
-          from nacl.signing import VerifyKey
-          key = VerifyKey(base64.b64decode(os.environ["SPARKLE_PUBLIC_KEY"]))
+          import base64, glob, os, re, subprocess, sys, tempfile
+          # Ed25519 mit OpenSSL 3 des Runners: kein Fremdpaket in einem Job, der veröffentlichen darf.
+          openssl = subprocess.run(["brew", "--prefix", "openssl@3"], capture_output=True, text=True, check=True).stdout.strip() + "/bin/openssl"
+          work = tempfile.mkdtemp()
+          der = bytes.fromhex("302a300506032b6570032100") + base64.b64decode(os.environ["SPARKLE_PUBLIC_KEY"])
+          open(work + "/key.der", "wb").write(der)
+
+          def check(path, signature):
+              open(work + "/sig", "wb").write(base64.b64decode(signature))
+              subprocess.run([openssl, "pkeyutl", "-verify", "-pubin", "-keyform", "DER", "-inkey", work + "/key.der",
+                              "-rawin", "-in", path, "-sigfile", work + "/sig"], check=True, capture_output=True)
+
+          verified = set()
           tag = os.environ["TAG"]; bad = False
           appcasts = glob.glob("assets/appcast-*.xml")
           if not appcasts:
@@ -128,10 +137,14 @@ jobs:
                       print(f"FEHLER  {url} zeigt nicht auf dieses Release"); bad = True; continue
                   path = "assets/" + url[len(prefix):]
                   try:
-                      key.verify(open(path, "rb").read(), base64.b64decode(sig))
+                      check(path, sig)
+                      verified.add(path)
                       print(f"OK      EdDSA {os.path.basename(path)}")
                   except Exception as e:
                       print(f"FEHLER  EdDSA {os.path.basename(path)}: {e}"); bad = True
+          for path in glob.glob("assets/*.zip") + glob.glob("assets/*.exe"):
+              if path not in verified:
+                  print(f"FEHLER  {os.path.basename(path)}: in keinem Appcast mit gültiger Signatur"); bad = True
           sys.exit(1 if bad else 0)
           PY
 
